@@ -164,6 +164,13 @@
 
 #define UART_HEADER_1             0xAAU
 #define UART_HEADER_2             0x55U
+/* Second header byte selects the checksum (both formats are accepted):
+ * 0x55: legacy 8-bit XOR of all bytes before it (1 byte).
+ * 0x56: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection,
+ *       xorout 0) over all bytes before it, appended big-endian (2 bytes).
+ * The STM32 answers in the format of the last valid command it received
+ * (XOR after reset), so an old Pi driver keeps working unchanged. */
+#define UART_HEADER_2_CRC16       0x56U
 
 #define UART_CMD_VELOCITY         0x01U
 #define UART_CMD_PID              0x02U
