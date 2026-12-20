@@ -25,6 +25,13 @@ static uint8_t pid_feedback_pending = 0;
 static uint8_t tx_use_crc16 = 0;
 
 volatile uint32_t debug_uart_rx_crc16_ok = 0;
+/* Legacy XOR frames dropped after the CRC-16 latch was set. */
+volatile uint32_t debug_uart_xor_after_latch = 0;
+/* Set by the first valid CRC-16 frame; cleared only by RS485_Init (reset).
+ * Noise can turn a CRC-16 frame into something that passes the 8-bit XOR
+ * check (seen on the floor: replies fell back to XOR for ~11 s), so once a
+ * CRC-16 host has spoken, XOR frames are no longer trusted. */
+static uint8_t crc16_latched = 0;
 
 static uint32_t last_command_time = 0;
 
@@ -369,6 +376,13 @@ static void ParseByte(uint8_t byte)
     if (parse_count < wire_length)
         return;
 
+    if ((crc16_latched != 0U) && (is_crc16 == 0U))
+    {
+        debug_uart_xor_after_latch++;
+        ShiftOne();
+        return;
+    }
+
     uint8_t valid;
 
     if (is_crc16 != 0U)
@@ -391,7 +405,10 @@ static void ParseByte(uint8_t byte)
         tx_use_crc16 = is_crc16;
 
         if (is_crc16 != 0U)
+        {
             debug_uart_rx_crc16_ok++;
+            crc16_latched = 1U;
+        }
 
         DecodeCommand(parse, frame_length);
     }
@@ -412,6 +429,7 @@ void RS485_Init(void)
 
     parse_count = 0;
     tx_use_crc16 = 0;
+    crc16_latched = 0;
 
     velocity_received = 0;
     pid_feedback_pending = 0;
