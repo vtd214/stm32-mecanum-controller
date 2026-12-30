@@ -10,7 +10,9 @@ Firmware for the STM32F401CCU6 that drives the four wheels of a mecanum mobile r
 - Acceleration ramp limited to 0.4 m/s²
 - PID gains adjustable over UART while running
 - Watchdog that stops the motors after 500 ms without a valid velocity command
-- BMI088 IMU driver, disabled by default (`BMI088_ENABLE`)
+- BMI088 IMU: calibrated yaw rate sent to the main computer
+- 25 MHz crystal as clock source, with automatic fallback to the internal oscillator
+- CRC-16 frame checksums, with support for the older XOR format
 
 ## Control loop
 
@@ -26,14 +28,24 @@ flowchart LR
 
 ## Serial protocol
 
-USART1 at 115200 baud. Commands start with `0xAA 0x55`, integers are big-endian `int16`, and the last byte is the XOR of all previous bytes.
+USART1 at 115200 baud. Every frame starts with `0xAA`, a format byte and an ID. Integers are big-endian.
 
-| Command | ID | Size | Payload |
+| Format byte | Checksum at the end |
+| --- | --- |
+| `0x55` | XOR of all previous bytes, 1 byte |
+| `0x56` | CRC-16/CCITT-FALSE, 2 bytes |
+
+The firmware answers in the format it receives. After the first valid CRC-16 frame it ignores XOR frames until the next reset.
+
+| Direction | ID | Size (XOR / CRC-16) | Payload |
 | --- | --- | --- | --- |
-| Velocity | `0x01` | 10 bytes | `vx`, `vy` in mm/s, `wz` in mrad/s |
-| PID gains | `0x02` | 28 bytes | `kp`, `ki`, `kd` × 1000 for each of the four wheels |
+| Received: velocity | `0x01` | 10 / 11 bytes | `vx`, `vy` in mm/s, `wz` in mrad/s |
+| Received: PID gains | `0x02` | 28 / 29 bytes | `kp`, `ki`, `kd` × 1000 for each of the four wheels |
+| Sent: wheel speeds | `0x01` | 12 / 13 bytes | Four wheel speeds, RPM × 10, every 20 ms |
+| Sent: PID gains | `0x03` | 10 / 11 bytes | `kp`, `ki`, `kd` × 1000 of the first wheel |
+| Sent: IMU | `0x04` | 10 / 11 bytes | Timestamp in ms (`uint32`), yaw rate in mrad/s, about 25 times per second |
 
-The controller sends wheel telemetry every 20 ms. The code is in [`rs485_protocol.c`](Core/Src/rs485_protocol.c).
+The code is in [`rs485_protocol.c`](Core/Src/rs485_protocol.c). On the robot, [`pi_amr_controller`](https://github.com/vtd214/amr-navigation/tree/master/pi_amr_controller) is the other side of this link.
 
 ## Configuration
 
@@ -43,7 +55,9 @@ Robot settings are in [`Core/Inc/robot_config.h`](Core/Inc/robot_config.h). Chec
 | --- | --- |
 | Wheel diameter | 97 mm |
 | Encoder counts per wheel revolution | 3598.6 (measured) |
-| `MECANUM_BASE_X_M`, `MECANUM_BASE_Y_M` | 0.20 m, 0.20 m |
+| `MECANUM_BASE_X_M`, `MECANUM_BASE_Y_M` | 0.170055 m, 0.167845 m (measured) |
+| `PID_KP`, `PID_KI`, `PID_KD` | 300, 3000, 0 |
+| Feedforward `PWM_FF_M1_K` to `PWM_FF_M4_OFFSET` | Measured for each motor |
 | Target speed limit | 2.0 m/s |
 
 ## Build and flash
