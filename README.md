@@ -60,6 +60,50 @@ Robot settings are in [`Core/Inc/robot_config.h`](Core/Inc/robot_config.h). Chec
 | Feedforward `PWM_FF_M1_K` to `PWM_FF_M4_OFFSET` | Measured for each motor |
 | Target speed limit | 2.0 m/s |
 
+## Pin assignment
+
+STM32F401CCU6. The pins are set in [`main.h`](Core/Inc/main.h) and `ommi_stm32.ioc`.
+
+### Motors and encoders
+
+| Motor | Wheel | LPWM | RPWM | Driver enable | Encoder C1 | Encoder C2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1 | Front left | PA8 | PB14 | PC13 | PA15 | PB3 |
+| M2 | Front right | PB15 | PA11 | PC14 | PB4 | PB5 |
+| M3 | Rear left | PA2 | PA3 | PC15 | PB6 | PB7 |
+| M4 | Rear right | PB8 | PB9 | PB12 | PA0 | PA1 |
+
+The PWM frequency is 1 kHz. One enable pin serves both the R_EN and L_EN inputs of a driver.
+
+### IMU (BMI088, SPI1)
+
+| BMI088 signal | STM32 pin |
+| --- | --- |
+| SCK | PA5 (`SPI1_SCK`) |
+| SDO1, SDO2 (sensor output) | PA6 (`SPI1_MISO`) |
+| SDI (sensor input) | PA7 (`SPI1_MOSI`) |
+| CSB1, accelerometer chip select | PA4 (`IMU_CS1`) |
+| CSB2, gyroscope chip select | PB0 (`IMU_CS2`) |
+
+| IMU setting | Value |
+| --- | --- |
+| SPI | Mode 0, 500 kHz |
+| Accelerometer | ±3 g, 100 Hz |
+| Gyroscope | ±250 °/s, 100 Hz |
+| Axes on the robot | X forward, Y left, Z up |
+
+The gyroscope offset is measured at every startup. Keep the robot still while the STM32 powers on or resets.
+
+### Other connections
+
+| Function | Pin |
+| --- | --- |
+| UART to the RS485 module, TX | PA9 |
+| UART to the RS485 module, RX | PA10 |
+| RS485 direction (`RS485_DE`) | PB13, kept low and not switched by the firmware |
+| ST-Link SWDIO, SWCLK | PA13, PA14 |
+| 25 MHz crystal | PH0, PH1 |
+
 ## Build and flash
 
 1. Open STM32CubeIDE and choose **File → Import → Existing Projects into Workspace**.
