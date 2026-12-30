@@ -1,6 +1,15 @@
 #include "imu_attitude.h"
 #include "bmi088.h"
 #include "quaternion.h"
+#include "imu_calibration.h"
+
+/* 0: measured offline bias (validation build). 1: original startup bias. */
+#ifndef TIV_USE_STARTUP_GYRO_BIAS
+#define TIV_USE_STARTUP_GYRO_BIAS 1
+#endif
+#if TIV_USE_STARTUP_GYRO_BIAS != 0 && TIV_USE_STARTUP_GYRO_BIAS != 1
+#error Invalid gyro bias policy
+#endif
 
 #include <math.h>
 #include <stddef.h>
@@ -11,6 +20,19 @@ static volatile float imu_yaw_deg = 0.0f;
 static uint32_t latest_gyro_timestamp_ms;
 static float latest_gyro_z_rad_s;
 static uint8_t latest_gyro_valid;
+/* Sum of every calibrated 100 Hz gyro_z sample since the last RS485 0x04
+ * frame, so the frame carries the window mean instead of one sample (the
+ * single 1-in-4 sample aliased the stick-slip spin and under-read yaw ~11%). */
+static float gyro_z_window_sum;
+static uint32_t gyro_z_window_count;
+static IMU_CalibratedSample_t latest_calibrated;
+
+uint8_t IMU_GetLatestCalibrated(IMU_CalibratedSample_t *out)
+{
+    if (latest_gyro_valid == 0U || out == NULL) return 0U;
+    *out = latest_calibrated;
+    return 1U;
+}
 
 uint8_t IMU_GetLatestGyroZ(uint32_t *timestamp_ms, float *gyro_z_rad_s)
 {
@@ -23,6 +45,21 @@ uint8_t IMU_GetLatestGyroZ(uint32_t *timestamp_ms, float *gyro_z_rad_s)
 
     *timestamp_ms = latest_gyro_timestamp_ms;
     *gyro_z_rad_s = latest_gyro_z_rad_s;
+    return 1U;
+}
+
+uint8_t IMU_TakeGyroZMean(float *gyro_z_mean_rad_s)
+{
+    if (latest_gyro_valid == 0U ||
+        gyro_z_mean_rad_s == NULL ||
+        gyro_z_window_count == 0U)
+    {
+        return 0U;
+    }
+
+    *gyro_z_mean_rad_s = gyro_z_window_sum / (float)gyro_z_window_count;
+    gyro_z_window_sum = 0.0f;
+    gyro_z_window_count = 0U;
     return 1U;
 }
 
@@ -39,6 +76,8 @@ void IMU_AttitudeTask(void)
     {
         latest_gyro_valid = 0U;
         have_previous_sample = 0U;
+        gyro_z_window_sum = 0.0f;
+        gyro_z_window_count = 0U;
         return;
     }
 
@@ -54,18 +93,37 @@ void IMU_AttitudeTask(void)
     {
         latest_gyro_valid = 0U;
         have_previous_sample = 0U;
+        gyro_z_window_sum = 0.0f;
+        gyro_z_window_count = 0U;
         return;
     }
 
-    /* BMI088_ReadData() đã trả tốc độ góc theo rad/s. */
-    const float gyro_x = sample.gx - imu_diag.mean[3];
-    const float gyro_y = sample.gy - imu_diag.mean[4];
-    const float gyro_z = sample.gz - imu_diag.mean[5];
+    /* Raw driver/mailbox/diagnostics stay unchanged. Correct only the consumer sample. */
+    float a[3] = {sample.ax, sample.ay, sample.az};
+    float w[3] = {sample.gx, sample.gy, sample.gz};
+    imu_calibrate(a, w);
+#if TIV_USE_STARTUP_GYRO_BIAS
+    /* Select startup bias INSTEAD of offline bias; never subtract both. */
+    w[0] = sample.gx - imu_diag.mean[3];
+    w[1] = sample.gy - imu_diag.mean[4];
+    w[2] = sample.gz - imu_diag.mean[5];
+#endif
+    const float gyro_x = w[0];
+    const float gyro_y = w[1];
+    const float gyro_z = w[2];
+
+    latest_calibrated = (IMU_CalibratedSample_t){
+        .timestamp_ms = sample.timestamp_ms,
+        .accel_m_s2 = {a[0], a[1], a[2]},
+        .gyro_rad_s = {w[0], w[1], w[2]}
+    };
 
     /* Dùng cùng mẫu cho telemetry RS485 và quaternion. */
     latest_gyro_timestamp_ms = sample.timestamp_ms;
     latest_gyro_z_rad_s = gyro_z;
     latest_gyro_valid = 1U;
+    gyro_z_window_sum += gyro_z;
+    gyro_z_window_count++;
 
     if (have_previous_sample == 0U)
     {

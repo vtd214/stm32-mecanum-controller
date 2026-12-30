@@ -15,11 +15,23 @@ static volatile uint8_t rx_ring[UART_RX_RING_SIZE];
 static volatile uint16_t rx_head = 0;
 static volatile uint16_t rx_tail = 0;
 
-static uint8_t parse[UART_FRAME_PID_SIZE];
+static uint8_t parse[UART_FRAME_PID_SIZE + 1U];
 static uint8_t parse_count = 0;
 
 static uint8_t velocity_received = 0;
 static uint8_t pid_feedback_pending = 0;
+
+/* 1: reply with CRC-16 frames (last valid command used CRC-16). */
+static uint8_t tx_use_crc16 = 0;
+
+volatile uint32_t debug_uart_rx_crc16_ok = 0;
+/* Legacy XOR frames dropped after the CRC-16 latch was set. */
+volatile uint32_t debug_uart_xor_after_latch = 0;
+/* Set by the first valid CRC-16 frame; cleared only by RS485_Init (reset).
+ * Noise can turn a CRC-16 frame into something that passes the 8-bit XOR
+ * check (seen on the floor: replies fell back to XOR for ~11 s), so once a
+ * CRC-16 host has spoken, XOR frames are no longer trusted. */
+static uint8_t crc16_latched = 0;
 
 static uint32_t last_command_time = 0;
 
@@ -65,6 +77,65 @@ static uint8_t CalculateCRC(
     }
 
     return crc;
+}
+
+/* CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection. */
+static uint16_t CalculateCRC16(
+    const uint8_t *data,
+    uint8_t length
+)
+{
+    uint16_t crc = 0xFFFFU;
+
+    for (uint8_t i = 0; i < length; i++)
+    {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+
+        for (uint8_t b = 0; b < 8U; b++)
+        {
+            if ((crc & 0x8000U) != 0U)
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            else
+                crc = (uint16_t)(crc << 1);
+        }
+    }
+
+    return crc;
+}
+
+/*
+ * Finish and send a feedback frame. frame[0..payload_len-1] holds the
+ * header and payload; the checksum is appended in the active format.
+ * The buffer must have room for payload_len + 2 bytes.
+ */
+static HAL_StatusTypeDef SendFrame(
+    uint8_t *frame,
+    uint8_t payload_len
+)
+{
+    uint8_t total;
+
+    if (tx_use_crc16 != 0U)
+    {
+        frame[1] = UART_HEADER_2_CRC16;
+        uint16_t crc = CalculateCRC16(frame, payload_len);
+        frame[payload_len] = (uint8_t)(crc >> 8);
+        frame[payload_len + 1U] = (uint8_t)(crc & 0xFFU);
+        total = (uint8_t)(payload_len + 2U);
+    }
+    else
+    {
+        frame[1] = UART_HEADER_2;
+        frame[payload_len] = CalculateCRC(frame, payload_len);
+        total = (uint8_t)(payload_len + 1U);
+    }
+
+    return HAL_UART_Transmit(
+        &huart1,
+        frame,
+        total,
+        UART_TX_TIMEOUT_MS
+    );
 }
 
 /* ================= CONVERSION ================= */
@@ -256,7 +327,8 @@ static void ParseByte(uint8_t byte)
     }
 
     if (parse_count == 1 &&
-        byte != UART_HEADER_2)
+        byte != UART_HEADER_2 &&
+        byte != UART_HEADER_2_CRC16)
     {
         parse_count = 0;
 
@@ -268,7 +340,7 @@ static void ParseByte(uint8_t byte)
         return;
     }
 
-    if (parse_count >= sizeof(parse))
+    if (parse_count >= (uint8_t)sizeof(parse))
     {
         debug_uart_parse_fail++;
         parse_count = 0;
@@ -297,17 +369,47 @@ static void ParseByte(uint8_t byte)
         return;
     }
 
-    if (parse_count < frame_length)
+    /* frame_length is the legacy (XOR) size; CRC-16 adds one byte. */
+    const uint8_t is_crc16 = (parse[1] == UART_HEADER_2_CRC16) ? 1U : 0U;
+    const uint8_t wire_length = (uint8_t)(frame_length + is_crc16);
+
+    if (parse_count < wire_length)
         return;
 
-    uint8_t crc =
-        CalculateCRC(
-            parse,
-            frame_length - 1
-        );
-
-    if (crc == parse[frame_length - 1])
+    if ((crc16_latched != 0U) && (is_crc16 == 0U))
     {
+        debug_uart_xor_after_latch++;
+        ShiftOne();
+        return;
+    }
+
+    uint8_t valid;
+
+    if (is_crc16 != 0U)
+    {
+        uint16_t rx_crc =
+            (uint16_t)(((uint16_t)parse[frame_length - 1U] << 8) |
+                       (uint16_t)parse[frame_length]);
+
+        valid = (CalculateCRC16(parse, frame_length - 1U) == rx_crc) ? 1U : 0U;
+    }
+    else
+    {
+        valid = (CalculateCRC(parse, frame_length - 1U) ==
+                 parse[frame_length - 1U]) ? 1U : 0U;
+    }
+
+    if (valid != 0U)
+    {
+        /* DecodeCommand checks the legacy length; the checksum is done. */
+        tx_use_crc16 = is_crc16;
+
+        if (is_crc16 != 0U)
+        {
+            debug_uart_rx_crc16_ok++;
+            crc16_latched = 1U;
+        }
+
         DecodeCommand(parse, frame_length);
     }
     else
@@ -326,6 +428,8 @@ void RS485_Init(void)
     rx_tail = 0;
 
     parse_count = 0;
+    tx_use_crc16 = 0;
+    crc16_latched = 0;
 
     velocity_received = 0;
     pid_feedback_pending = 0;
@@ -439,7 +543,7 @@ void HAL_UART_ErrorCallback(
 
 void RS485_SendFeedback(void)
 {
-    uint8_t frame[UART_FEEDBACK_VELOCITY_SIZE] =
+    uint8_t frame[UART_FEEDBACK_VELOCITY_SIZE + 1U] =
     {
         UART_HEADER_1,
         UART_HEADER_2,
@@ -465,16 +569,8 @@ void RS485_SendFeedback(void)
         );
     }
 
-    frame[11] =
-        CalculateCRC(frame, 11);
-
     HAL_StatusTypeDef result =
-        HAL_UART_Transmit(
-            &huart1,
-            frame,
-            sizeof(frame),
-            UART_TX_TIMEOUT_MS
-        );
+        SendFrame(frame, UART_FEEDBACK_VELOCITY_SIZE - 1U);
 
     if (result == HAL_OK)
     {
@@ -511,7 +607,13 @@ void RS485_SendImuFeedback(void)
         return;
     }
 
-    uint8_t frame[UART_FEEDBACK_IMU_SIZE] = {
+    /* Send the mean over the window, not the latest single sample. */
+    if (IMU_TakeGyroZMean(&gyro_z_rad_s) == 0U)
+    {
+        return;
+    }
+
+    uint8_t frame[UART_FEEDBACK_IMU_SIZE + 1U] = {
         UART_HEADER_1,
         UART_HEADER_2,
         UART_FEEDBACK_IMU
@@ -523,11 +625,8 @@ void RS485_SendImuFeedback(void)
     frame[6] = (uint8_t)timestamp_ms;
 
     WriteInt16BE(&frame[7], SaturateInt16(gyro_z_rad_s * 1000.0f));
-    frame[9] = CalculateCRC(frame, 9U);
-
     last_attempt_ms = now;
-    if (HAL_UART_Transmit(&huart1, frame, sizeof(frame),
-                          UART_TX_TIMEOUT_MS) == HAL_OK)
+    if (SendFrame(frame, UART_FEEDBACK_IMU_SIZE - 1U) == HAL_OK)
     {
         last_sent_timestamp_ms = timestamp_ms;
         has_sent_sample = 1U;
@@ -545,7 +644,7 @@ void RS485_SendPidFeedback(void)
      * Frame size: 10 bytes
      */
 
-    uint8_t frame[UART_FEEDBACK_PID_SIZE] =
+    uint8_t frame[UART_FEEDBACK_PID_SIZE + 1U] =
     {
         UART_HEADER_1,
         UART_HEADER_2,
@@ -573,16 +672,8 @@ void RS485_SendPidFeedback(void)
         )
     );
 
-    frame[9] =
-        CalculateCRC(frame, 9);
-
     HAL_StatusTypeDef result =
-        HAL_UART_Transmit(
-            &huart1,
-            frame,
-            sizeof(frame),
-            UART_TX_TIMEOUT_MS
-        );
+        SendFrame(frame, UART_FEEDBACK_PID_SIZE - 1U);
 
     /* ---------- PID TX DEBUG ---------- */
 

@@ -27,6 +27,11 @@
  * M1: Experimentally calibrated.
  * M2-M4: Provisional values based on M1.
  *
+ * 2026-12-19: all four K/offset refitted on the HSE clock (feature/hse-clock-16mhz)
+ * from a hung-wheel FF-only sweep 0.1-0.4 m/s (motor_sweep_hse_20261219_015546):
+ * PWM = K*v + offset fitted against measured speed. Old values: M1 1526/24.3,
+ * M2 1515/21.3, M3 1585/18.1, M4 1535/20.6.
+ *
  * PWM approximately = K * speed + offset
  *
  * Current configuration:
@@ -36,17 +41,17 @@
  * M4 = +1 motor sign
  */
 
-#define PWM_FF_M1_K              1526.0f
-#define PWM_FF_M1_OFFSET           24.3f
+#define PWM_FF_M1_K              1543.9f
+#define PWM_FF_M1_OFFSET           23.0f
 
-#define PWM_FF_M2_K              1515.0f
-#define PWM_FF_M2_OFFSET           21.3f
+#define PWM_FF_M2_K              1571.1f
+#define PWM_FF_M2_OFFSET           20.8f
 
-#define PWM_FF_M3_K              1585.0f
-#define PWM_FF_M3_OFFSET           18.1f
+#define PWM_FF_M3_K              1548.1f
+#define PWM_FF_M3_OFFSET           15.8f
 
-#define PWM_FF_M4_K              1535.0f
-#define PWM_FF_M4_OFFSET           20.6f
+#define PWM_FF_M4_K              1595.2f
+#define PWM_FF_M4_OFFSET           17.1f
 
 /* ================= CONTROL ================= */
 
@@ -115,33 +120,57 @@
  * Kinematic geometry:
  * Half wheelbase dimensions in meters.
  *
- * Verify these against the actual chassis.
+ * Measured 2026-12-19: wheelbase 0.34011 m, track 0.33569 m
+ * -> a = 0.170055 m, b = 0.167845 m (was 0.20/0.20). Must match base_x/base_y
+ * of pi_amr_controller on the Pi.
  */
 
-#define MECANUM_BASE_X_M          0.20f
-#define MECANUM_BASE_Y_M          0.20f
+#define MECANUM_BASE_X_M          0.170055f
+#define MECANUM_BASE_Y_M          0.167845f
 
 /* ================= PID ================= */
 
 /*
- * Current tested PID configuration.
+ * Wheel speed PI on top of the feedforward: PWM = FF(command) + PID.
+ * Units: error in m/s, output in PWM counts (0..999).
  *
- * Important:
- * PID output is a PWM correction.
- * Feedforward supplies most of the PWM.
+ * Gain choice (2026-12-19). FF slope is ~1550 PWM per m/s on every wheel.
+ * On the floor the rear wheels reached only 55-63 % of command under FF
+ * alone (c1 spin, 0.1 m/s), i.e. up to ~0.045 m/s error = ~70 PWM missing.
+ *  - KP 300 = 0.2 x FF slope: proportional loop gain 0.2, so the measured
+ *    speed filter (5-sample window + EMA, ~60 ms lag) cannot destabilise it,
+ *    and encoder quantisation noise (~0.002 m/s filtered) gives < 1 PWM.
+ *  - KI 3000: integral rate KI/FF ~ 2 s^-1, so a 70 PWM shortfall is closed
+ *    in ~0.5 s, still well below the motor/filter bandwidth (~10 rad/s).
+ *  - KD 0: the derivative of the quantised, filtered speed is only noise.
+ *  - Output clamp 250 PWM (25 % of range); the integral is clamped so that
+ *    KI x integral alone cannot exceed the output clamp.
+ * Runtime gains sent over UART CMD 0x02 are int16/1000 (max 32.767): do
+ * not use /set_wheel_pid with these gains, it would overwrite them.
+ * Previous values (unused, PID output was discarded): KP 1, KI 1, KD 0.05,
+ * integral limit 2.0.
  */
 
-#define PID_KP                    1.0f
-#define PID_KI                    1.0f
-#define PID_KD                    0.05f
+#define WHEEL_PID_ENABLE              1
 
-#define PID_INTEGRAL_LIMIT         2.0f
-#define PID_OUTPUT_LIMIT         250.0f
+#define PID_KP                    300.0f
+#define PID_KI                   3000.0f
+#define PID_KD                      0.0f
+
+#define PID_OUTPUT_LIMIT          250.0f
+#define PID_INTEGRAL_LIMIT  (PID_OUTPUT_LIMIT / PID_KI)
 
 /* ================= UART PROTOCOL ================= */
 
 #define UART_HEADER_1             0xAAU
 #define UART_HEADER_2             0x55U
+/* Second header byte selects the checksum (both formats are accepted):
+ * 0x55: legacy 8-bit XOR of all bytes before it (1 byte).
+ * 0x56: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection,
+ *       xorout 0) over all bytes before it, appended big-endian (2 bytes).
+ * The STM32 answers in the format of the last valid command it received
+ * (XOR after reset), so an old Pi driver keeps working unchanged. */
+#define UART_HEADER_2_CRC16       0x56U
 
 #define UART_CMD_VELOCITY         0x01U
 #define UART_CMD_PID              0x02U
